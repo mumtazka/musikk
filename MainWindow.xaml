@@ -1,0 +1,12 @@
+<Window x:Class="DesktopLyrics.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" WindowStyle="None" AllowsTransparency="True" Background="Transparent" ShowInTaskbar="False" ResizeMode="NoResize">
+ <Grid Background="Transparent">
+  <Canvas x:Name="Bars" VerticalAlignment="Bottom" IsHitTestVisible="False"/>
+  <Border x:Name="Lyrics" Width="520" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" MouseLeftButtonDown="StartDrag" MouseMove="DragMoveWidget" MouseLeftButtonUp="EndDrag">
+   <StackPanel>
+    <TextBlock x:Name="Previous" TextAlignment="Center" TextWrapping="Wrap" FontSize="21" FontWeight="Medium" Opacity=".68" Margin="0,0,0,9"/>
+    <TextBlock x:Name="Current" TextAlignment="Center" TextWrapping="Wrap" FontSize="29" FontWeight="Bold" Margin="0,0,0,9"/>
+    <TextBlock x:Name="Next" TextAlignment="Center" TextWrapping="Wrap" FontSize="21" FontWeight="Medium" Opacity=".82"/>
+   </StackPanel>
+  </Border>
+ </Grid>
+</Window>

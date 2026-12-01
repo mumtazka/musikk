@@ -1,0 +1,214 @@
+using System.IO;
+using System.Net.Http;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+using Windows.Media.Control;
+
+namespace DesktopLyrics;
+
+public partial class MainWindow : Window
+{
+    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint parameter, System.Text.StringBuilder result, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string? cls, string? title);
+    [DllImport("user32.dll")] static extern IntPtr SetParent(IntPtr child, IntPtr parent);
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+
+    readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(8) };
+    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    readonly object audioLock = new();
+    readonly float[] samples = new float[2048];
+    readonly double[] levels = new double[80];
+    readonly string settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopLyrics", "settings.json");
+    WasapiLoopbackCapture? capture;
+    GlobalSystemMediaTransportControlsSessionManager? media;
+    List<(double Time, string Text)> lines = [];
+    string track = "";
+    string wallpaper = "";
+    int cursor;
+    bool dragging;
+    Point dragStart;
+    Point origin;
+    double x = 190, y = 280;
+    bool showBars = true, showLyrics = true, dynamicColor = true;
+    string fixedColor = "#a2d9a6";
+    System.Windows.Forms.NotifyIcon? tray;
+    record Settings(double X, double Y, bool ShowBars, bool ShowLyrics, bool DynamicColor, string FixedColor);
+    DateTime nextMediaCheck = DateTime.MinValue;
+    bool checking;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Left = SystemParameters.VirtualScreenLeft; Top = SystemParameters.VirtualScreenTop;
+        Width = SystemParameters.VirtualScreenWidth; Height = SystemParameters.VirtualScreenHeight;
+        var font = new FontFamily(new Uri("pack://application:,,,/"), "./Assets/#Bricolage Grotesque");
+        Previous.FontFamily = Current.FontFamily = Next.FontFamily = font;
+        LoadSettings();
+        Lyrics.Margin = new Thickness(x, y, 0, 0);
+        Loaded += async (_, _) => { AttachDesktop(); CreateMenu(); ApplySettings(); StartAudio(); try { media = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync(); } catch { } timer.Start(); };
+        timer.Tick += async (_, _) => { DrawBars(); if (DateTime.UtcNow >= nextMediaCheck && !checking) await UpdateMedia(); };
+        Closed += (_, _) => { timer.Stop(); capture?.Dispose(); tray?.Dispose(); http.Dispose(); };
+    }
+    void AttachDesktop()
+    {
+        var progman = FindWindow("Progman", null);
+        SendMessageTimeout(progman, 0x052C, IntPtr.Zero, IntPtr.Zero, 0, 1000, out _);
+        SetParent(new System.Windows.Interop.WindowInteropHelper(this).Handle, progman);
+    }
+    void StartAudio()
+    {
+        try {
+            capture = new WasapiLoopbackCapture();
+            capture.DataAvailable += (_, e) => {
+                lock (audioLock) {
+                    int bytes = capture.WaveFormat.BitsPerSample / 8;
+                    int channels = capture.WaveFormat.Channels;
+                    for (int i = 0; i + bytes * channels <= e.BytesRecorded; i += bytes * channels) {
+                        float value = capture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat || capture.WaveFormat.Encoding == WaveFormatEncoding.Extensible
+                            ? BitConverter.ToSingle(e.Buffer, i) : BitConverter.ToInt16(e.Buffer, i) / 32768f;
+                        samples[cursor++ % samples.Length] = float.IsFinite(value) ? value : 0;
+                    }
+                }
+            };
+            capture.StartRecording();
+        } catch { }
+    }
+    void DrawBars()
+    {
+        Complex[] fft = new Complex[2048];
+        lock (audioLock) for (int i = 0; i < fft.Length; i++) fft[i] = samples[(cursor + i) % samples.Length] * (0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (fft.Length - 1)));
+        for (int i = 1, j = 0; i < fft.Length; i++) {
+            int bit = fft.Length >> 1; for (; (j & bit) != 0; bit >>= 1) j ^= bit; j ^= bit;
+            if (i < j) (fft[i], fft[j]) = (fft[j], fft[i]);
+        }
+        for (int length = 2; length <= fft.Length; length *= 2) {
+            Complex step = Complex.FromPolarCoordinates(1, -2 * Math.PI / length);
+            for (int start = 0; start < fft.Length; start += length) {
+                Complex w = Complex.One;
+                for (int j = 0; j < length / 2; j++) {
+                    var a = fft[start + j]; var b = w * fft[start + j + length / 2];
+                    fft[start + j] = a + b; fft[start + j + length / 2] = a - b; w *= step;
+                }
+            }
+        }
+        if (!showBars) { Bars.Children.Clear(); return; }
+        Bars.Width = ActualWidth; Bars.Height = 220; Bars.Children.Clear();
+        for (int i = 0; i < levels.Length; i++) {
+            int bin = Math.Clamp((int)Math.Pow(2, 1 + i * 8.5 / levels.Length), 1, 1023);
+            double target = Math.Min(1, fft[bin].Magnitude / 22);
+            levels[i] = levels[i] * .7 + target * .3;
+            double width = ActualWidth / levels.Length;
+            double height = levels[i] * 200;
+            var bar = new Rectangle { Width = Math.Max(1, width - 3), Height = height, Fill = Current.Foreground };
+            Canvas.SetLeft(bar, i * width); Canvas.SetTop(bar, 220 - height); Bars.Children.Add(bar);
+        }
+    }
+    async Task UpdateMedia()
+    {
+        checking = true; nextMediaCheck = DateTime.UtcNow.AddSeconds(1);
+        try {
+            if (dynamicColor) UpdateWallpaper();
+            var session = media?.GetCurrentSession();
+            if (session == null) { Previous.Text = Current.Text = Next.Text = ""; return; }
+            var info = await session.TryGetMediaPropertiesAsync();
+            var key = info.Artist + "\n" + info.Title;
+            if (key != track) {
+                track = key; lines.Clear(); Previous.Text = Current.Text = Next.Text = "";
+                if (info.Title.Length == 0 || info.Artist.Length == 0) return;
+                var query = $"https://lrclib.net/api/get?artist_name={Uri.EscapeDataString(info.Artist)}&track_name={Uri.EscapeDataString(info.Title)}";
+                using var response = await http.GetAsync(query);
+                if (response.IsSuccessStatusCode) {
+                    using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                    if (json.RootElement.TryGetProperty("syncedLyrics", out var lyrics) && lyrics.ValueKind == JsonValueKind.String)
+                        lines = ParseLyrics(lyrics.GetString() ?? "");
+                }
+            }
+            double position = session.GetTimelineProperties().Position.TotalSeconds;
+            int active = lines.FindLastIndex(line => line.Time <= position);
+            Previous.Text = active > 0 ? lines[active - 1].Text : "";
+            Current.Text = active >= 0 ? lines[active].Text : "";
+            Next.Text = active + 1 < lines.Count ? lines[active + 1].Text : "";
+        } catch { } finally { checking = false; }
+    }
+    static List<(double Time, string Text)> ParseLyrics(string value)
+    {
+        var result = new List<(double, string)>();
+        foreach (string line in value.Split('\n')) {
+            var matches = Regex.Matches(line, @"\[(\d+):(\d+(?:\.\d+)?)\]");
+            string text = Regex.Replace(line, @"\[\d+:\d+(?:\.\d+)?\]", "").Trim();
+            foreach (Match match in matches)
+                if (double.TryParse(match.Groups[2].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double seconds))
+                    result.Add((int.Parse(match.Groups[1].Value) * 60 + seconds, text));
+        }
+        return result.OrderBy(line => line.Item1).ToList();
+    }
+    void UpdateWallpaper()
+    {
+        var path = new System.Text.StringBuilder(1024);
+        if (!SystemParametersInfo(0x73, (uint)path.Capacity, path, 0) || path.ToString() == wallpaper) return;
+        wallpaper = path.ToString();
+        try {
+            var bitmap = new BitmapImage(); bitmap.BeginInit(); bitmap.UriSource = new Uri(wallpaper); bitmap.DecodePixelWidth = 32; bitmap.CacheOption = BitmapCacheOption.OnLoad; bitmap.EndInit();
+            var converted = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+            byte[] pixels = new byte[converted.PixelWidth * converted.PixelHeight * 4]; converted.CopyPixels(pixels, converted.PixelWidth * 4, 0);
+            double brightness = 0;
+            for (int i = 0; i < pixels.Length; i += 4) brightness += (pixels[i] * .0722 + pixels[i + 1] * .7152 + pixels[i + 2] * .2126) / 255;
+            bool light = brightness / (pixels.Length / 4) > .55;
+            Current.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(light ? "#245c31" : "#a2d9a6"));
+            Previous.Foreground = Next.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(light ? "#1e2b24" : "#f0f4f1"));
+        } catch { }
+    }
+    void StartDrag(object sender, MouseButtonEventArgs e) { dragging = true; dragStart = e.GetPosition(this); origin = new Point(x, y); Lyrics.CaptureMouse(); }
+    void DragMoveWidget(object sender, MouseEventArgs e) { if (!dragging) return; var p = e.GetPosition(this); x = Math.Clamp(origin.X + p.X - dragStart.X, 0, Math.Max(0, ActualWidth - Lyrics.ActualWidth)); y = Math.Clamp(origin.Y + p.Y - dragStart.Y, 0, Math.Max(0, ActualHeight - Lyrics.ActualHeight)); Lyrics.Margin = new Thickness(x, y, 0, 0); }
+    void EndDrag(object sender, MouseButtonEventArgs e) { dragging = false; Lyrics.ReleaseMouseCapture(); SaveSettings(); }
+    void SaveSettings() {
+        Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
+        File.WriteAllText(settingsPath, JsonSerializer.Serialize(new Settings(x, y, showBars, showLyrics, dynamicColor, fixedColor)));
+    }
+    void LoadSettings() {
+        try {
+            var data = JsonSerializer.Deserialize<Settings>(File.ReadAllText(settingsPath));
+            if (data != null) { x = data.X; y = data.Y; showBars = data.ShowBars; showLyrics = data.ShowLyrics; dynamicColor = data.DynamicColor; fixedColor = data.FixedColor; }
+        } catch { }
+    }
+    void ApplySettings() {
+        Lyrics.Visibility = showLyrics ? Visibility.Visible : Visibility.Hidden;
+        if (dynamicColor) { wallpaper = ""; UpdateWallpaper(); }
+        else {
+            try { Current.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(fixedColor)); } catch { Current.Foreground = Brushes.LightGreen; }
+            Previous.Foreground = Next.Foreground = Brushes.White;
+        }
+    }
+    void CreateMenu() {
+        var menu = new System.Windows.Forms.ContextMenuStrip();
+        var bars = new System.Windows.Forms.ToolStripMenuItem("Enable visualizer") { Checked = showBars, CheckOnClick = true };
+        var lyrics = new System.Windows.Forms.ToolStripMenuItem("Enable lyrics") { Checked = showLyrics, CheckOnClick = true };
+        var dynamicItem = new System.Windows.Forms.ToolStripMenuItem("Dynamic wallpaper color") { Checked = dynamicColor, CheckOnClick = true };
+        var color = new System.Windows.Forms.ToolStripMenuItem("Choose fixed color");
+        var exit = new System.Windows.Forms.ToolStripMenuItem("Exit");
+        bars.CheckedChanged += (_, _) => { showBars = bars.Checked; SaveSettings(); };
+        lyrics.CheckedChanged += (_, _) => { showLyrics = lyrics.Checked; ApplySettings(); SaveSettings(); };
+        dynamicItem.CheckedChanged += (_, _) => { dynamicColor = dynamicItem.Checked; ApplySettings(); SaveSettings(); };
+        color.Click += (_, _) => {
+            using var dialog = new System.Windows.Forms.ColorDialog { FullOpen = true };
+            if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK) {
+                fixedColor = $"#{dialog.Color.R:X2}{dialog.Color.G:X2}{dialog.Color.B:X2}";
+                dynamicItem.Checked = false; ApplySettings(); SaveSettings();
+            }
+        };
+        exit.Click += (_, _) => Close();
+        menu.Items.AddRange([bars, lyrics, dynamicItem, color, new System.Windows.Forms.ToolStripSeparator(), exit]);
+        tray = new System.Windows.Forms.NotifyIcon { Text = "Desktop Lyrics Visualizer", Icon = System.Drawing.SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
+    }
+}
