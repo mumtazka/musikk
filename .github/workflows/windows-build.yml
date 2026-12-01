@@ -24,9 +24,10 @@ jobs:
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --yes --no-progress }
           if (!(Test-Path $iscc)) { throw "Inno Setup is missing" }
-          & $iscc installer.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc installer.iss 2>&1 | Tee-Object -FilePath inno.log
+          if ($LASTEXITCODE -ne 0) { $msg = (Get-Content inno.log -Tail 12) -join " "; Write-Output "::error::$msg"; exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
