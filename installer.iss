@@ -16,7 +16,7 @@ WizardStyle=modern
 Source: "publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\DesktopLyrics.exe"
-Name: "{autostart}\{#AppName}"; Filename: "{app}\DesktopLyrics.exe"; Tasks: startup
+Name: "{userstartup}\{#AppName}"; Filename: "{app}\DesktopLyrics.exe"; Tasks: startup
 [Tasks]
 Name: "startup"; Description: "Start automatically with Windows"; Flags: checkedonce
 [Run]
