@@ -67,14 +67,29 @@ static class Harness {
         Thread.Sleep(200);
       }
       if(!found) { Console.WriteLine("SKIP: fixture did not become a current Windows media session"); return; }
+      void AwaitPosition(double desired) {
+        Position(desired);
+        for(int i=0;i<40;i++) {
+          var actual = manager.GetCurrentSession()?.GetTimelineProperties().Position.TotalSeconds ?? -1;
+          if(Math.Abs(actual-desired)<0.2) {
+            Console.WriteLine($"PASS: Windows fixture published position {actual:F3}");
+            return;
+          }
+          Thread.Sleep(125);
+        }
+        var timeline=manager.GetCurrentSession()?.GetTimelineProperties();
+        throw new Exception($"FIXTURE: Windows did not report desired {desired}; actual={timeline?.Position.TotalSeconds}, end={timeline?.EndTime.TotalSeconds}");
+      }
       SetField(win,"media",manager);
       SetField(win,"track","Musikk QA\nTimeline fixture");
       SetField(win,"lines",new List<(double,string)>{(0,"Opening"),(1,"First line"),(5,"Second line"),(10,"Third line")});
+      AwaitPosition(2);
       RenderMedia(win);
+      Console.WriteLine($"Actual lyric at 2s: {current.Text}, track: {Field(win,"track")}, timeline: {manager.GetCurrentSession()?.GetTimelineProperties().Position.TotalSeconds}");
       Check(current.Text=="First line","Real SMTC session selects correct lyric at 2 seconds");
-      Position(6); Thread.Sleep(300); RenderMedia(win);
+      AwaitPosition(6); RenderMedia(win);
       Check(current.Text=="Second line","Real SMTC session seek forward");
-      Position(0); Thread.Sleep(300); RenderMedia(win);
+      AwaitPosition(0); RenderMedia(win);
       Check(current.Text=="Opening","Real SMTC session seek backward");
     }
   }
