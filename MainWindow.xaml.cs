@@ -36,10 +36,12 @@ public partial class MainWindow : Window
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     readonly object audioLock = new();
     readonly float[] samples = new float[2048];
+    readonly Complex[] fft = new Complex[2048];
     readonly double[] levels = new double[80];
     readonly string settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopLyrics", "settings.json");
     WasapiLoopbackCapture? capture;
     GlobalSystemMediaTransportControlsSessionManager? media;
+    GlobalSystemMediaTransportControlsSession? activeSession;
     List<(double Time, string Text)> lines = [];
     string track = "";
     string wallpaper = "";
@@ -53,6 +55,7 @@ public partial class MainWindow : Window
     System.Windows.Forms.NotifyIcon? tray;
     record Settings(double X, double Y, bool ShowBars, bool ShowLyrics, bool DynamicColor, string FixedColor);
     DateTime nextMediaCheck = DateTime.MinValue;
+    DateTime nextLyricsRetry = DateTime.MinValue;
     bool checking;
 
     public MainWindow()
@@ -65,7 +68,7 @@ public partial class MainWindow : Window
         LoadSettings();
         Lyrics.Margin = new Thickness(x, y, 0, 0);
         Loaded += async (_, _) => { AttachDesktop(); CreateMenu(); ApplySettings(); StartAudio(); try { media = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync(); } catch { } timer.Start(); };
-        timer.Tick += async (_, _) => { DrawBars(); if (DateTime.UtcNow >= nextMediaCheck && !checking) await UpdateMedia(); };
+        timer.Tick += async (_, _) => { DrawBars(); RenderLyrics(); if (DateTime.UtcNow >= nextMediaCheck && !checking) await UpdateMedia(); };
         Closed += (_, _) => { timer.Stop(); capture?.Dispose(); tray?.Dispose(); http.Dispose(); };
     }
     void AttachDesktop()
@@ -85,7 +88,8 @@ public partial class MainWindow : Window
                     for (int i = 0; i + bytes * channels <= e.BytesRecorded; i += bytes * channels) {
                         float value = capture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat || capture.WaveFormat.Encoding == WaveFormatEncoding.Extensible
                             ? BitConverter.ToSingle(e.Buffer, i) : BitConverter.ToInt16(e.Buffer, i) / 32768f;
-                        samples[cursor++ % samples.Length] = float.IsFinite(value) ? value : 0;
+                        samples[cursor] = float.IsFinite(value) ? value : 0;
+                        cursor = (cursor + 1) % samples.Length;
                     }
                 }
             };
@@ -94,7 +98,7 @@ public partial class MainWindow : Window
     }
     void DrawBars()
     {
-        Complex[] fft = new Complex[2048];
+        if (!showBars) { Bars.Children.Clear(); return; }
         lock (audioLock) for (int i = 0; i < fft.Length; i++) fft[i] = samples[(cursor + i) % samples.Length] * (0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (fft.Length - 1)));
         for (int i = 1, j = 0; i < fft.Length; i++) {
             int bit = fft.Length >> 1; for (; (j & bit) != 0; bit >>= 1) j ^= bit; j ^= bit;
@@ -110,44 +114,76 @@ public partial class MainWindow : Window
                 }
             }
         }
-        if (!showBars) { Bars.Children.Clear(); return; }
-        Bars.Width = ActualWidth; Bars.Height = 220; Bars.Children.Clear();
+        Bars.Width = ActualWidth; Bars.Height = 220;
+        if (Bars.Children.Count != levels.Length) {
+            Bars.Children.Clear();
+            for (int i = 0; i < levels.Length; i++) Bars.Children.Add(new Rectangle());
+        }
         for (int i = 0; i < levels.Length; i++) {
             int bin = Math.Clamp((int)Math.Pow(2, 1 + i * 8.5 / levels.Length), 1, 1023);
             double target = Math.Min(1, fft[bin].Magnitude / 22);
             levels[i] = levels[i] * .7 + target * .3;
             double width = ActualWidth / levels.Length;
             double height = levels[i] * 200;
-            var bar = new Rectangle { Width = Math.Max(1, width - 3), Height = height, Fill = Current.Foreground };
-            Canvas.SetLeft(bar, i * width); Canvas.SetTop(bar, 220 - height); Bars.Children.Add(bar);
+            var bar = (Rectangle)Bars.Children[i];
+            bar.Width = Math.Max(1, width - 3); bar.Height = height; bar.Fill = Current.Foreground;
+            Canvas.SetLeft(bar, i * width); Canvas.SetTop(bar, 220 - height);
         }
     }
     async Task UpdateMedia()
     {
-        checking = true; nextMediaCheck = DateTime.UtcNow.AddSeconds(1);
+        checking = true; nextMediaCheck = DateTime.UtcNow.AddMilliseconds(500);
         try {
             if (dynamicColor) UpdateWallpaper();
-            var session = media?.GetCurrentSession();
-            if (session == null) { Previous.Text = Current.Text = Next.Text = ""; return; }
+            media ??= await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            var session = media.GetCurrentSession();
+            if (session == null) {
+                activeSession = null; track = ""; lines.Clear();
+                Previous.Text = Current.Text = Next.Text = ""; return;
+            }
             var info = await session.TryGetMediaPropertiesAsync();
+            activeSession = session;
             var key = info.Artist + "\n" + info.Title;
             if (key != track) {
                 track = key; lines.Clear(); Previous.Text = Current.Text = Next.Text = "";
-                if (info.Title.Length == 0 || info.Artist.Length == 0) return;
+                nextLyricsRetry = DateTime.MinValue;
+            }
+            if (lines.Count == 0 && DateTime.UtcNow >= nextLyricsRetry && info.Title.Length > 0 && info.Artist.Length > 0) {
+                // Retry transient network failures without repeatedly requesting missing songs.
+                nextLyricsRetry = DateTime.UtcNow.AddSeconds(15);
                 var query = $"https://lrclib.net/api/get?artist_name={Uri.EscapeDataString(info.Artist)}&track_name={Uri.EscapeDataString(info.Title)}";
                 using var response = await http.GetAsync(query);
                 if (response.IsSuccessStatusCode) {
                     using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
                     if (json.RootElement.TryGetProperty("syncedLyrics", out var lyrics) && lyrics.ValueKind == JsonValueKind.String)
                         lines = ParseLyrics(lyrics.GetString() ?? "");
-                }
+                    nextLyricsRetry = DateTime.MaxValue;
+                } else if ((int)response.StatusCode == 404) nextLyricsRetry = DateTime.MaxValue;
             }
-            double position = session.GetTimelineProperties().Position.TotalSeconds;
+            RenderLyrics();
+        } catch { } finally { checking = false; }
+    }
+    static double PositionAt(double position, DateTimeOffset updated, DateTimeOffset now, bool playing, double rate, double duration)
+    {
+        if (playing && updated != default)
+            position += Math.Max(0, (now - updated).TotalSeconds) * (double.IsFinite(rate) ? rate : 1);
+        position = Math.Max(0, position);
+        return duration > 0 ? Math.Min(position, duration) : position;
+    }
+    void RenderLyrics()
+    {
+        if (activeSession == null) return;
+        try {
+            var timeline = activeSession.GetTimelineProperties();
+            var playback = activeSession.GetPlaybackInfo();
+            double position = PositionAt(timeline.Position.TotalSeconds, timeline.LastUpdatedTime, DateTimeOffset.UtcNow,
+                playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                playback.PlaybackRate ?? 1, timeline.EndTime.TotalSeconds);
             int active = lines.FindLastIndex(line => line.Time <= position);
             Previous.Text = active > 0 ? lines[active - 1].Text : "";
             Current.Text = active >= 0 ? lines[active].Text : "";
             Next.Text = active + 1 < lines.Count ? lines[active + 1].Text : "";
-        } catch { } finally { checking = false; }
+        } catch { }
     }
     static List<(double Time, string Text)> ParseLyrics(string value)
     {
@@ -156,8 +192,8 @@ public partial class MainWindow : Window
             var matches = Regex.Matches(line, @"\[(\d+):(\d+(?:\.\d+)?)\]");
             string text = Regex.Replace(line, @"\[\d+:\d+(?:\.\d+)?\]", "").Trim();
             foreach (Match match in matches)
-                if (double.TryParse(match.Groups[2].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double seconds))
-                    result.Add((int.Parse(match.Groups[1].Value) * 60 + seconds, text));
+                if (int.TryParse(match.Groups[1].Value, out int minutes) && double.TryParse(match.Groups[2].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double seconds) && double.IsFinite(seconds) && seconds < 60)
+                    result.Add((minutes * 60d + seconds, text));
         }
         return result.OrderBy(line => line.Item1).ToList();
     }

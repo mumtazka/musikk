@@ -85,6 +85,15 @@ static class Harness {
     Check(result.Select(x => x.Time).SequenceEqual(new[]{1d,3.12,8.5,62.5}), "LRC fractional timestamps and chronological sort");
     Check(result[1].Text == "multi" && result[2].Text == "multi", "LRC repeated line");
     Check(((List<(double,string)>)parse.Invoke(null,new object[]{""})!).Count == 0,"LRC empty content");
+    var clock = typeof(MainWindow).GetMethod("PositionAt",BindingFlags.Static|BindingFlags.NonPublic)!;
+    var then = DateTimeOffset.UtcNow;
+    double Clock(double position,double elapsed,bool playing,double rate,double duration) => (double)clock.Invoke(null,new object[]{position,then,then.AddSeconds(elapsed),playing,rate,duration})!;
+    Check(Clock(5,2,true,1,60)==7,"Playing interpolates stale timeline");
+    Check(Clock(5,2,false,1,60)==5,"Paused timeline does not move");
+    Check(Clock(5,2,true,1.5,60)==8,"Playback speed respected");
+    Check(Clock(59,4,true,1,60)==60,"Playback position clamped to media duration");
+    Check(Clock(5,-2,true,1,60)==5,"Future timestamp does not reverse playback");
+    Check(((List<(double,string)>)parse.Invoke(null,new object[]{"[999999999999999:02]bad\n[00:70]bad\n[00:02]valid"})!).Count==1,"Malformed and overflowing LRC timestamps do not crash");
     var app = new Application();
     var win = new MainWindow();
     win.Measure(new Size(1280,720));
