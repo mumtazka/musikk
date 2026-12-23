@@ -88,12 +88,15 @@ static class Harness {
       Console.WriteLine($"Actual lyric at 2s: {current.Text}, track: {Field(win,"track")}, timeline: {manager.GetCurrentSession()?.GetTimelineProperties().Position.TotalSeconds}");
       Check(current.Text=="First line","Real SMTC session selects correct lyric at 2 seconds");
       AwaitPosition(6); RenderMedia(win);
+      Console.WriteLine($"Actual lyric at 6s: {current.Text}; active timeline: {((GlobalSystemMediaTransportControlsSession?)Field(win,"activeSession"))?.GetTimelineProperties().Position.TotalSeconds}; thread access: {win.Dispatcher.CheckAccess()}");
       Check(current.Text=="Second line","Real SMTC session seek forward");
       AwaitPosition(0); RenderMedia(win);
       Check(current.Text=="Opening","Real SMTC session seek backward");
     }
   }
   [STAThread] static void Main() {
+    SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+    System.Diagnostics.Trace.Listeners.Add(new System.Diagnostics.ConsoleTraceListener());
     var parse = typeof(MainWindow).GetMethod("ParseLyrics", BindingFlags.Static | BindingFlags.NonPublic)!;
     var result = (List<(double Time, string Text)>)parse.Invoke(null, new object[] {"[ar:QA]\n[01:02.50]last\n[00:03.12][00:08.50]multi\n[00:01]first\ninvalid"})!;
     Check(result.Count == 4, "LRC parsed multi timestamp, metadata and malformed line");

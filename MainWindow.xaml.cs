@@ -161,7 +161,7 @@ public partial class MainWindow : Window
                 } else if ((int)response.StatusCode == 404) nextLyricsRetry = DateTime.MaxValue;
             }
             RenderLyrics();
-        } catch { } finally { checking = false; }
+        } catch (Exception e) { System.Diagnostics.Trace.TraceWarning("Media update: " + e.GetType().Name); } finally { checking = false; }
     }
     static double PositionAt(double position, DateTimeOffset updated, DateTimeOffset now, bool playing, double rate, double duration)
     {
@@ -183,7 +183,7 @@ public partial class MainWindow : Window
             Previous.Text = active > 0 ? lines[active - 1].Text : "";
             Current.Text = active >= 0 ? lines[active].Text : "";
             Next.Text = active + 1 < lines.Count ? lines[active + 1].Text : "";
-        } catch { }
+        } catch (Exception e) { System.Diagnostics.Trace.TraceWarning("Lyrics render: " + e.GetType().Name); }
     }
     static List<(double Time, string Text)> ParseLyrics(string value)
     {
