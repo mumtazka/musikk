@@ -77,24 +77,47 @@ public partial class MainWindow : Window
         SendMessageTimeout(progman, 0x052C, IntPtr.Zero, IntPtr.Zero, 0, 1000, out _);
         SetParent(new System.Windows.Interop.WindowInteropHelper(this).Handle, progman);
     }
+    static float DecodeSample(byte[] buffer, int i, int bytes, bool isFloat)
+    {
+        if (isFloat) return bytes == 4 ? BitConverter.ToSingle(buffer, i) :
+            bytes == 8 ? (float)BitConverter.ToDouble(buffer, i) : 0f;
+        return bytes switch {
+            1 => (buffer[i] - 128) / 128f,
+            2 => BitConverter.ToInt16(buffer, i) / 32768f,
+            3 => ((buffer[i] | buffer[i + 1] << 8 | buffer[i + 2] << 16) << 8 >> 8) / 8388608f,
+            4 => BitConverter.ToInt32(buffer, i) / 2147483648f,
+            _ => 0f
+        };
+    }
     void StartAudio()
     {
         try {
-            capture = new WasapiLoopbackCapture();
-            capture.DataAvailable += (_, e) => {
+            var source = new WasapiLoopbackCapture();
+            capture = source;
+            var format = source.WaveFormat;
+            int bytes = format.BitsPerSample / 8;
+            int channels = format.Channels;
+            bool isFloat = format.Encoding == WaveFormatEncoding.IeeeFloat ||
+                format is WaveFormatExtensible extensible && extensible.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71");
+            source.DataAvailable += (_, e) => {
+                if (bytes <= 0 || channels <= 0) return;
                 lock (audioLock) {
-                    int bytes = capture.WaveFormat.BitsPerSample / 8;
-                    int channels = capture.WaveFormat.Channels;
                     for (int i = 0; i + bytes * channels <= e.BytesRecorded; i += bytes * channels) {
-                        float value = capture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat || capture.WaveFormat.Encoding == WaveFormatEncoding.Extensible
-                            ? BitConverter.ToSingle(e.Buffer, i) : BitConverter.ToInt16(e.Buffer, i) / 32768f;
-                        samples[cursor] = float.IsFinite(value) ? value : 0;
+                        float value = 0;
+                        for (int channel = 0; channel < channels; channel++) {
+                            float sample = DecodeSample(e.Buffer, i + channel * bytes, bytes, isFloat);
+                            if (float.IsFinite(sample)) value += Math.Clamp(sample, -1f, 1f);
+                        }
+                        samples[cursor] = value / channels;
                         cursor = (cursor + 1) % samples.Length;
                     }
                 }
             };
-            capture.StartRecording();
-        } catch { }
+            source.StartRecording();
+        } catch (Exception e) {
+            System.Diagnostics.Trace.TraceWarning("Audio capture: " + e.GetType().Name);
+            capture?.Dispose(); capture = null;
+        }
     }
     void DrawBars()
     {

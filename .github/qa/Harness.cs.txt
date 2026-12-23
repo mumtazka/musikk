@@ -7,6 +7,9 @@ using System.Windows.Threading;
 using Windows.Media;
 using Windows.Media.Control;
 using Windows.Media.Playback;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 static class Harness {
   static void Check(bool ok, string name) {
     if (!ok) throw new Exception("FAIL: " + name);
@@ -94,6 +97,27 @@ static class Harness {
       Check(current.Text=="Opening","Real SMTC session seek backward");
     }
   }
+  static void AudioTest(MainWindow win, float[] samples) {
+    MMDevice? endpoint;
+    try {
+      using var enumerator = new MMDeviceEnumerator();
+      endpoint = enumerator.GetDefaultAudioEndpoint(DataFlow.Render,Role.Multimedia);
+    } catch(Exception e) {
+      Console.WriteLine("SKIP: no Windows runner audio output endpoint: " + e.GetType().Name);
+      return;
+    }
+    using(endpoint) {
+      Invoke(win,"StartAudio");
+      Check(Field(win,"capture") is WasapiLoopbackCapture,"WASAPI loopback initialized on actual audio endpoint");
+      using var output = new WasapiOut(endpoint,AudioClientShareMode.Shared,true,100);
+      output.Init(new SignalGenerator(48000,2){Frequency=440,Gain=0.25,Type=SignalGeneratorType.Sin});
+      Array.Clear(samples);
+      output.Play();
+      Pump(Task.Delay(1500).ContinueWith(_=>true));
+      output.Stop();
+      Check(samples.Any(s=>Math.Abs(s)>0.01),"Actual Windows output tone reaches Musikk WASAPI capture buffer");
+    }
+  }
   [STAThread] static void Main() {
     SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
     System.Diagnostics.Trace.Listeners.Add(new System.Diagnostics.ConsoleTraceListener());
@@ -112,6 +136,12 @@ static class Harness {
     Check(Clock(59,4,true,1,60)==60,"Playback position clamped to media duration");
     Check(Clock(5,-2,true,1,60)==5,"Future timestamp does not reverse playback");
     Check(((List<(double,string)>)parse.Invoke(null,new object[]{"[999999999999999:02]bad\n[00:70]bad\n[00:02]valid"})!).Count==1,"Malformed and overflowing LRC timestamps do not crash");
+    var decode=typeof(MainWindow).GetMethod("DecodeSample",BindingFlags.Static|BindingFlags.NonPublic)!;
+    float Decode(byte[] data,int bytes,bool floating) => (float)decode.Invoke(null,new object[]{data,0,bytes,floating})!;
+    Check(Math.Abs(Decode(BitConverter.GetBytes((short)-16384),2,false)+0.5)<0.001,"16-bit signed PCM decode");
+    Check(Math.Abs(Decode(new byte[]{0,0,0xc0},3,false)+0.5)<0.001,"24-bit signed PCM decode");
+    Check(Math.Abs(Decode(BitConverter.GetBytes(1073741824),4,false)-0.5)<0.001,"32-bit signed PCM decode");
+    Check(Math.Abs(Decode(BitConverter.GetBytes(0.5f),4,true)-0.5)<0.001,"32-bit float decode");
     var app = new Application();
     var win = new MainWindow();
     win.Measure(new Size(1280,720));
@@ -132,6 +162,7 @@ static class Harness {
     Invoke(win,"DrawBars");
     Check(bars.Children.Count == 0,"Visualizer toggle hides bars");
     MediaSessionTest(win,current);
+    AudioTest(win,samples);
     win.Close();
     app.Shutdown();
   }
