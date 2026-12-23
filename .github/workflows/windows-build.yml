@@ -28,6 +28,17 @@ jobs:
           if (!(Test-Path $iscc)) { throw "Inno Setup is missing" }
           & $iscc installer.iss 2>&1 | Tee-Object -FilePath inno.log
           if ($LASTEXITCODE -ne 0) { $msg = (Get-Content inno.log -Tail 12) -join " "; Write-Output "::error::$msg"; exit 1 }
+      - name: Windows runtime smoke tests
+        shell: pwsh
+        timeout-minutes: 8
+        run: ./.github/qa/windows-smoke.ps1
+      - name: Upload QA logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-qa-logs
+          path: ${{ runner.temp }}/musikk-qa/*.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer

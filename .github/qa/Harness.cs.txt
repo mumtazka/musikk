@@ -1,0 +1,42 @@
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Shapes;
+using DesktopLyrics;
+static class Harness {
+  static void Check(bool ok, string name) {
+    if (!ok) throw new Exception("FAIL: " + name);
+    Console.WriteLine("PASS: " + name);
+  }
+  static object? Field(object obj, string name) => obj.GetType().GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(obj);
+  static object? Invoke(object obj, string name) => obj.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(obj, null);
+  [STAThread] static void Main() {
+    var parse = typeof(MainWindow).GetMethod("ParseLyrics", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var result = (List<(double Time, string Text)>)parse.Invoke(null, new object[] {"[ar:QA]\n[01:02.50]last\n[00:03.12][00:08.50]multi\n[00:01]first\ninvalid"})!;
+    Check(result.Count == 4, "LRC parsed multi timestamp, metadata and malformed line");
+    Check(result.Select(x => x.Time).SequenceEqual(new[]{1d,3.12,8.5,62.5}), "LRC fractional timestamps and chronological sort");
+    Check(result[1].Text == "multi" && result[2].Text == "multi", "LRC repeated line");
+    Check(((List<(double,string)>)parse.Invoke(null,new object[]{""})!).Count == 0,"LRC empty content");
+    var app = new Application();
+    var win = new MainWindow();
+    win.Measure(new Size(1280,720));
+    win.Arrange(new Rect(0,0,1280,720));
+    var current = (TextBlock)Field(win,"Current")!;
+    var bars = (Canvas)Field(win,"Bars")!;
+    var samples = (float[])Field(win,"samples")!;
+    for(int i=0;i<samples.Length;i++) samples[i]=(float)(0.8*Math.Sin(2*Math.PI*32*i/samples.Length));
+    Invoke(win,"ApplySettings");
+    Check(current.Foreground != null,"WPF current lyric foreground");
+    Invoke(win,"DrawBars");
+    Check(bars.Children.Count == 80,"WPF draws 80 actual visualizer bars");
+    Check(bars.Children.OfType<Rectangle>().Any(r=>r.Height>0.1),"Sine signal generates visible FFT response");
+    Array.Clear(samples);
+    for(int i=0;i<30;i++) Invoke(win,"DrawBars");
+    Check(bars.Children.OfType<Rectangle>().All(r=>r.Height<0.1),"FFT silence decays");
+    win.GetType().GetField("showBars",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(win,false);
+    Invoke(win,"DrawBars");
+    Check(bars.Children.Count == 0,"Visualizer toggle hides bars");
+    win.Close();
+    app.Shutdown();
+  }
+}
