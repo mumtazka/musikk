@@ -3,6 +3,10 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Shapes;
 using DesktopLyrics;
+using System.Windows.Threading;
+using Windows.Media;
+using Windows.Media.Control;
+using Windows.Media.Playback;
 static class Harness {
   static void Check(bool ok, string name) {
     if (!ok) throw new Exception("FAIL: " + name);
@@ -10,6 +14,70 @@ static class Harness {
   }
   static object? Field(object obj, string name) => obj.GetType().GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(obj);
   static object? Invoke(object obj, string name) => obj.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(obj, null);
+  static void SetField(object obj, string name, object? value) => obj.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(obj,value);
+  static T Pump<T>(Task<T> task) {
+    var frame = new DispatcherFrame();
+    var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+    timeout.Tick += (_,_) => { timeout.Stop(); frame.Continue = false; };
+    if (!task.IsCompleted) {
+      var dispatcher = Dispatcher.CurrentDispatcher;
+      task.ContinueWith(_ => dispatcher.BeginInvoke(() => frame.Continue = false), TaskScheduler.Default);
+      timeout.Start(); Dispatcher.PushFrame(frame); timeout.Stop();
+    }
+    if (!task.IsCompleted) throw new TimeoutException("WinRT call timed out");
+    return task.GetAwaiter().GetResult();
+  }
+  static void RenderMedia(MainWindow win) {
+    var task = (Task)Invoke(win,"UpdateMedia")!;
+    Pump(task.ContinueWith(t=>{ t.GetAwaiter().GetResult(); return true; }));
+  }
+  static void MediaSessionTest(MainWindow win, TextBlock current) {
+    MediaPlayer? player = null;
+    GlobalSystemMediaTransportControlsSessionManager? manager = null;
+    SystemMediaTransportControls? control = null;
+    try {
+      manager = Pump(GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask());
+      player = new MediaPlayer();
+      player.CommandManager.IsEnabled = false;
+      control = player.SystemMediaTransportControls;
+      control.IsEnabled = true;
+      control.IsPlayEnabled = control.IsPauseEnabled = true;
+      control.DisplayUpdater.Type = MediaPlaybackType.Music;
+      control.DisplayUpdater.MusicProperties.Artist = "Musikk QA";
+      control.DisplayUpdater.MusicProperties.Title = "Timeline fixture";
+      control.DisplayUpdater.Update();
+      control.PlaybackStatus = MediaPlaybackStatus.Paused;
+    } catch(Exception e) {
+      Console.WriteLine("SKIP: Windows runner could not initialize actual SMTC fixture: " + e.GetType().Name + " " + e.Message);
+      player?.Dispose(); return;
+    }
+    using(player) {
+      void Position(double seconds) => control.UpdateTimelineProperties(new SystemMediaTransportControlsTimelineProperties {
+        StartTime=TimeSpan.Zero, MinSeekTime=TimeSpan.Zero, EndTime=TimeSpan.FromSeconds(60),
+        MaxSeekTime=TimeSpan.FromSeconds(60), Position=TimeSpan.FromSeconds(seconds)
+      });
+      Position(2);
+      bool found = false;
+      for(int i=0;i<20;i++) {
+        var session = manager.GetCurrentSession();
+        if(session != null) {
+          var data = Pump(session.TryGetMediaPropertiesAsync().AsTask());
+          if(data.Artist=="Musikk QA" && data.Title=="Timeline fixture") { found = true; break; }
+        }
+        Thread.Sleep(200);
+      }
+      if(!found) { Console.WriteLine("SKIP: fixture did not become a current Windows media session"); return; }
+      SetField(win,"media",manager);
+      SetField(win,"track","Musikk QA\nTimeline fixture");
+      SetField(win,"lines",new List<(double,string)>{(0,"Opening"),(1,"First line"),(5,"Second line"),(10,"Third line")});
+      RenderMedia(win);
+      Check(current.Text=="First line","Real SMTC session selects correct lyric at 2 seconds");
+      Position(6); Thread.Sleep(300); RenderMedia(win);
+      Check(current.Text=="Second line","Real SMTC session seek forward");
+      Position(0); Thread.Sleep(300); RenderMedia(win);
+      Check(current.Text=="Opening","Real SMTC session seek backward");
+    }
+  }
   [STAThread] static void Main() {
     var parse = typeof(MainWindow).GetMethod("ParseLyrics", BindingFlags.Static | BindingFlags.NonPublic)!;
     var result = (List<(double Time, string Text)>)parse.Invoke(null, new object[] {"[ar:QA]\n[01:02.50]last\n[00:03.12][00:08.50]multi\n[00:01]first\ninvalid"})!;
@@ -36,6 +104,7 @@ static class Harness {
     win.GetType().GetField("showBars",BindingFlags.Instance|BindingFlags.NonPublic)!.SetValue(win,false);
     Invoke(win,"DrawBars");
     Check(bars.Children.Count == 0,"Visualizer toggle hides bars");
+    MediaSessionTest(win,current);
     win.Close();
     app.Shutdown();
   }
